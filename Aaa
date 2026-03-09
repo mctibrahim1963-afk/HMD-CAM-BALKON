@@ -1,0 +1,284 @@
+# cam_balkon_takip_web.py
+# Çalıştırma: streamlit run cam_balkon_takip_web.py
+
+import streamlit as st
+import sqlite3
+import pandas as pd
+from datetime import datetime
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+import os
+import io
+
+# Veritabanı bağlantısı yardımcı fonksiyon
+def get_db_connection():
+    conn = sqlite3.connect("cam_balkon_projeleri.db")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+# Veritabanı oluştur (ilk seferde)
+def init_db():
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS projeler
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  musteri_ad TEXT NOT NULL,
+                  telefon TEXT,
+                  adres TEXT,
+                  olcu_tarihi TEXT,
+                  sistem_tipi TEXT,
+                  cam_tipi TEXT,
+                  profil_renk TEXT,
+                  aksesuarlar TEXT,
+                  toplam_fiyat REAL DEFAULT 0,
+                  pesinat REAL DEFAULT 0,
+                  durum TEXT DEFAULT 'Ölçü Alınacak',
+                  montaj_tarihi TEXT,
+                  foto_yolu TEXT,
+                  notlar TEXT,
+                  son_guncelleme TEXT)''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# Durum seçenekleri
+durumlar = [
+    "Ölçü Alınacak", "Ölçü Alındı", "Teklif Verildi", "Sipariş Onaylandı",
+    "Üretimde", "Üretim Tamam", "Montaj Bekliyor", "Montaj Yapıldı",
+    "Teslim Edildi", "Ödeme Tamam", "Arşiv"
+]
+
+sistem_tipleri = ["Sürme", "Katlanır", "Giyotin", "Isıcamlı Sürme", "Isıcamlı Katlanır", "Diğer"]
+profil_renkleri = ["Beyaz", "Antrasit", "Kahve", "Mat Siyah", "Krom", "Diğer"]
+
+# ── Sidebar - Menü ───────────────────────────────────────────────
+st.sidebar.title("Cam Balkon Takip")
+sayfa = st.sidebar.radio("Sayfa Seç", ["Proje Listesi & Arama", "Yeni Proje Ekle / Düzenle", "PDF Oluştur & Rapor"])
+
+# ── Proje Listesi & Arama ────────────────────────────────────────
+if sayfa == "Proje Listesi & Arama":
+    st.header("Proje Listesi")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        arama = st.text_input("Müşteri / Telefon / Adres Ara")
+    with col2:
+        filtre_durum = st.selectbox("Durum Filtre", ["Tümü"] + durumlar)
+
+    conn = get_db_connection()
+    query = "SELECT id, musteri_ad, telefon, sistem_tipi, durum, montaj_tarihi, toplam_fiyat, (toplam_fiyat - pesinat) as kalan, son_guncelleme FROM projeler WHERE 1=1"
+    params = []
+
+    if arama:
+        query += " AND (musteri_ad LIKE ? OR telefon LIKE ? OR adres LIKE ?)"
+        params.extend([f"%{arama}%", f"%{arama}%", f"%{arama}%"])
+
+    if filtre_durum != "Tümü":
+        query += " AND durum = ?"
+        params.append(filtre_durum)
+
+    query += " ORDER BY son_guncelleme DESC"
+
+    df = pd.read_sql_query(query, conn, params=params)
+    conn.close()
+
+    if not df.empty:
+        st.dataframe(
+            df.style.format({
+                "toplam_fiyat": "{:,.2f} ₺",
+                "kalan": "{:,.2f} ₺"
+            }).background_gradient(subset=['durum'], cmap='YlGn')
+        )
+
+        secili_id = st.selectbox(
+            "Düzenlemek/Silmek/PDF için proje seç",
+            options=df["id"].tolist(),
+            format_func=lambda x: f"{x} - {df[df['id']==x]['musteri_ad'].values[0]}"
+        )
+
+        col_del, col_pdf = st.columns(2)
+        with col_del:
+            if st.button("Seçili Projeyi Sil", type="primary"):
+                if st.session_state.get("onay_sil", False):
+                    conn = get_db_connection()
+                    conn.execute("DELETE FROM projeler WHERE id = ?", (secili_id,))
+                    conn.commit()
+                    conn.close()
+                    st.success("Proje silindi!")
+                    st.rerun()
+                else:
+                    st.session_state["onay_sil"] = True
+                    st.warning("Silmek istediğine emin misin? Tekrar tıkla.")
+
+        with col_pdf:
+            if st.button("Teklif PDF Oluştur"):
+                conn = get_db_connection()
+                proje = conn.execute("SELECT * FROM projeler WHERE id = ?", (secili_id,)).fetchone()
+                conn.close()
+
+                if proje:
+                    buffer = io.BytesIO()
+                    c = canvas.Canvas(buffer, pagesize=A4)
+                    w, h = A4
+
+                    c.setFont("Helvetica-Bold", 16)
+                    c.drawString(50, h-80, "CAM BALKON TEKLİF / PROJE")
+
+                    c.setFont("Helvetica", 12)
+                    y = h - 120
+                    lines = [
+                        f"Müşteri: {proje['musteri_ad']}",
+                        f"Telefon: {proje['telefon'] or '-'}",
+                        f"Adres: {proje['adres'] or '-'}",
+                        f"Ölçü Tarihi: {proje['olcu_tarihi']}",
+                        f"Sistem: {proje['sistem_tipi']}",
+                        f"Cam: {proje['cam_tipi'] or '-'}",
+                        f"Profil: {proje['profil_renk']}",
+                        f"Aksesuar: {proje['aksesuarlar'] or '-'}",
+                        f"Toplam: {proje['toplam_fiyat']:,.2f} ₺",
+                        f"Peşinat: {proje['pesinat']:,.2f} ₺",
+                        f"Kalan: {(proje['toplam_fiyat'] - proje['pesinat']):,.2f} ₺",
+                        f"Durum: {proje['durum']}",
+                        f"Montaj: {proje['montaj_tarihi'] or '-'}",
+                        f"Foto: {proje['foto_yolu'] or 'Yok'}",
+                        f"Notlar: {proje['notlar'] or '-'}"
+                    ]
+
+                    for line in lines:
+                        c.drawString(50, y, line)
+                        y -= 22
+
+                    c.save()
+                    buffer.seek(0)
+
+                    st.download_button(
+                        label="PDF İndir",
+                        data=buffer,
+                        file_name=f"teklif_{proje['musteri_ad'].replace(' ', '_')}.pdf",
+                        mime="application/pdf"
+                    )
+    else:
+        st.info("Henüz proje yok veya arama sonucu boş.")
+
+# ── Yeni Proje Ekle / Düzenle ────────────────────────────────────
+elif sayfa == "Yeni Proje Ekle / Düzenle":
+    st.header("Proje Ekle / Düzenle")
+
+    # Düzenleme için seçili proje varsa yükle
+    if "edit_id" not in st.session_state:
+        st.session_state.edit_id = None
+
+    col_sel = st.columns(1)[0]
+    with col_sel:
+        conn = get_db_connection()
+        ids = pd.read_sql_query("SELECT id, musteri_ad FROM projeler ORDER BY id DESC", conn)
+        conn.close()
+
+        secenekler = ["Yeni Proje"] + [f"{row['id']} - {row['musteri_ad']}" for _, row in ids.iterrows()]
+        secim = st.selectbox("Düzenlenecek proje (veya Yeni)", secenekler)
+
+        if secim != "Yeni Proje":
+            edit_id = int(secim.split(" - ")[0])
+            if st.session_state.edit_id != edit_id:
+                st.session_state.edit_id = edit_id
+                conn = get_db_connection()
+                proje = conn.execute("SELECT * FROM projeler WHERE id = ?", (edit_id,)).fetchone()
+                conn.close()
+
+                st.session_state.form = {
+                    "musteri_ad": proje["musteri_ad"],
+                    "telefon": proje["telefon"] or "",
+                    "adres": proje["adres"] or "",
+                    "olcu_tarihi": proje["olcu_tarihi"],
+                    "sistem_tipi": proje["sistem_tipi"],
+                    "cam_tipi": proje["cam_tipi"] or "",
+                    "profil_renk": proje["profil_renk"],
+                    "aksesuarlar": proje["aksesuarlar"] or "",
+                    "toplam_fiyat": float(proje["toplam_fiyat"]),
+                    "pesinat": float(proje["pesinat"]),
+                    "durum": proje["durum"],
+                    "montaj_tarihi": proje["montaj_tarihi"] or "",
+                    "foto_yolu": proje["foto_yolu"] or "",
+                    "notlar": proje["notlar"] or ""
+                }
+        else:
+            st.session_state.edit_id = None
+            if "form" not in st.session_state:
+                st.session_state.form = {
+                    "musteri_ad": "", "telefon": "", "adres": "",
+                    "olcu_tarihi": datetime.now().strftime("%d.%m.%Y"),
+                    "sistem_tipi": "Sürme", "cam_tipi": "", "profil_renk": "Beyaz",
+                    "aksesuarlar": "", "toplam_fiyat": 0.0, "pesinat": 0.0,
+                    "durum": "Ölçü Alınacak", "montaj_tarihi": "",
+                    "foto_yolu": "", "notlar": ""
+                }
+
+    with st.form("proje_form"):
+        musteri_ad = st.text_input("Müşteri Adı *", value=st.session_state.form["musteri_ad"])
+        telefon = st.text_input("Telefon", value=st.session_state.form["telefon"])
+        adres = st.text_area("Adres", value=st.session_state.form["adres"], height=80)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            olcu_tarihi = st.text_input("Ölçü Tarihi", value=st.session_state.form["olcu_tarihi"])
+            sistem_tipi = st.selectbox("Sistem Tipi", sistem_tipleri, index=sistem_tipleri.index(st.session_state.form["sistem_tipi"]))
+            cam_tipi = st.text_input("Cam Tipi/Kalınlık", value=st.session_state.form["cam_tipi"])
+            profil_renk = st.selectbox("Profil Renk", profil_renkleri, index=profil_renkleri.index(st.session_state.form["profil_renk"]))
+
+        with col2:
+            aksesuarlar = st.text_area("Aksesuarlar", value=st.session_state.form["aksesuarlar"], height=80)
+            toplam_fiyat = st.number_input("Toplam Fiyat (₺)", value=st.session_state.form["toplam_fiyat"], min_value=0.0, step=100.0)
+            pesinat = st.number_input("Peşinat (₺)", value=st.session_state.form["pesinat"], min_value=0.0, step=100.0)
+            kalan = toplam_fiyat - pesinat
+            st.metric("Kalan Ödeme", f"{kalan:,.2f} ₺", delta_color="normal" if kalan <= 0 else "inverse")
+
+        durum = st.selectbox("Durum", durumlar, index=durumlar.index(st.session_state.form["durum"]))
+        montaj_tarihi = st.text_input("Montaj Tarihi (gg.aa.yyyy)", value=st.session_state.form["montaj_tarihi"])
+
+        foto_yolu = st.text_input("Fotoğraf/Kroki Dosya Yolu", value=st.session_state.form["foto_yolu"])
+        # Not: Streamlit'te dosya yükleme için st.file_uploader kullanılabilir ama yol kaydetmek için şimdilik metin
+
+        notlar = st.text_area("Notlar / Ek Ölçü", value=st.session_state.form["notlar"], height=120)
+
+        submitted = st.form_submit_button("Kaydet / Güncelle")
+
+        if submitted:
+            if not musteri_ad.strip():
+                st.error("Müşteri adı zorunlu!")
+            else:
+                tarih = datetime.now().strftime("%Y-%m-%d %H:%M")
+                conn = get_db_connection()
+                c = conn.cursor()
+
+                if st.session_state.edit_id:
+                    c.execute("""UPDATE projeler SET 
+                                 musteri_ad=?, telefon=?, adres=?, olcu_tarihi=?, sistem_tipi=?, cam_tipi=?, 
+                                 profil_renk=?, aksesuarlar=?, toplam_fiyat=?, pesinat=?, durum=?, 
+                                 montaj_tarihi=?, foto_yolu=?, notlar=?, son_guncelleme=?
+                                 WHERE id=?""",
+                              (musteri_ad, telefon, adres, olcu_tarihi, sistem_tipi, cam_tipi,
+                               profil_renk, aksesuarlar, toplam_fiyat, pesinat, durum,
+                               montaj_tarihi, foto_yolu, notlar, tarih, st.session_state.edit_id))
+                    st.success("Proje güncellendi!")
+                else:
+                    c.execute("""INSERT INTO projeler 
+                                 (musteri_ad, telefon, adres, olcu_tarihi, sistem_tipi, cam_tipi, profil_renk, aksesuarlar,
+                                  toplam_fiyat, pesinat, durum, montaj_tarihi, foto_yolu, notlar, son_guncelleme)
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                              (musteri_ad, telefon, adres, olcu_tarihi, sistem_tipi, cam_tipi,
+                               profil_renk, aksesuarlar, toplam_fiyat, pesinat, durum,
+                               montaj_tarihi, foto_yolu, notlar, tarih))
+                    st.success("Proje eklendi!")
+
+                conn.commit()
+                conn.close()
+                st.rerun()
+
+# ── PDF & Rapor (ekstra sayfa) ───────────────────────────────────
+elif sayfa == "PDF Oluştur & Rapor":
+    st.header("Toplu Rapor & PDF")
+    st.info("Şu an bireysel PDF yukarıdaki listeden oluşturuluyor. İleride toplu rapor eklenebilir.")
+
+st.sidebar.markdown("---")
+st.sidebar.info("Streamlit ile yapıldı • Veriler yerel SQLite'ta saklanıyor • Bursa Cam Balkon Takip 2026")
